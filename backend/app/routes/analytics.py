@@ -1,5 +1,5 @@
-from fastapi import APIRouter, HTTPException, Depends, status
-from typing import List, Dict
+from fastapi import APIRouter, HTTPException, Depends, status, Query
+from typing import List
 from datetime import datetime, timedelta
 
 from ..models.user import User
@@ -9,53 +9,49 @@ from .auth import get_current_user
 
 router = APIRouter()
 
-# ==================== OVERALL SHOP ANALYTICS ====================
+# ==================== OVERVIEW ANALYTICS ====================
 
 @router.get("/analytics/overview", response_model=dict)
 async def get_overview_analytics(
-    days: int = 30,
+    days: int = Query(default=30, ge=1, le=365),
     current_user: User = Depends(get_current_user)
 ):
     """
-    Get overall shop analytics with AI predictions
-    
-    - Total sales, revenue, profit (customizable period)
-    - Top 10 best-selling products (all companies)
+    Overall shop analytics with AI predictions.
+    - Total sales, revenue, profit for the selected period
+    - Top 10 best-selling products
     - Low stock alerts
     - AI sales prediction for next week
-    - Sales trend (last 7 days)
+    - Sales trend for the last 7 days
     """
-    
-    # Calculate date range
     end_date = datetime.now()
     start_date = end_date - timedelta(days=days)
-    
-    # Overall statistics
-    stats_query = """
-        SELECT 
-            COALESCE(SUM(quantity_sold), 0) as total_sales,
-            COALESCE(SUM(revenue), 0) as total_revenue,
-            COALESCE(SUM(profit), 0) as total_profit,
-            COUNT(DISTINCT product_id) as products_sold,
-            COUNT(DISTINCT company_id) as active_companies
+
+    # Overall stats
+    stats = execute_query(
+        """
+        SELECT
+            COALESCE(SUM(quantity_sold), 0) AS total_sales,
+            COALESCE(SUM(revenue), 0)       AS total_revenue,
+            COALESCE(SUM(profit), 0)        AS total_profit,
+            COUNT(DISTINCT product_id)      AS products_sold,
+            COUNT(DISTINCT company_id)      AS active_companies
         FROM sales_history
         WHERE user_id = %s AND sale_date >= %s
-    """
-    
-    stats = execute_query(
-        stats_query, 
-        (current_user.id, start_date.date()), 
+        """,
+        (current_user.id, start_date.date()),
         fetch_one=True
     )
-    
-    # Top selling products (all companies combined)
-    top_products_query = """
-        SELECT 
+
+    # Top 10 selling products
+    top_products = execute_query(
+        """
+        SELECT
             p.product_name,
             c.company_name,
-            SUM(s.quantity_sold) as sold,
-            SUM(s.revenue) as revenue,
-            SUM(s.profit) as profit
+            SUM(s.quantity_sold) AS sold,
+            SUM(s.revenue)       AS revenue,
+            SUM(s.profit)        AS profit
         FROM sales_history s
         LEFT JOIN products p ON s.product_id = p.id
         LEFT JOIN companies c ON s.company_id = c.id
@@ -63,66 +59,65 @@ async def get_overview_analytics(
         GROUP BY p.id, p.product_name, c.company_name
         ORDER BY sold DESC
         LIMIT 10
-    """
-    
-    top_products = execute_query(
-        top_products_query,
+        """,
         (current_user.id, start_date.date()),
         fetch_all=True
     )
-    
-    # Low stock alerts (products at or below reorder level)
-    low_stock_query = """
-        SELECT 
-            p.id,
-            p.product_name,
-            c.company_name,
-            p.stock,
-            p.reorder_level,
-            p.price
+
+    # Low stock alerts
+    low_stock = execute_query(
+        """
+        SELECT p.id, p.product_name, c.company_name, p.stock, p.reorder_level, p.price
         FROM products p
         LEFT JOIN companies c ON p.company_id = c.id
         WHERE p.user_id = %s AND p.stock <= p.reorder_level
         ORDER BY p.stock ASC
         LIMIT 10
-    """
-    
-    low_stock = execute_query(low_stock_query, (current_user.id,), fetch_all=True)
-    
-    # Get data for AI prediction
-    products_query = "SELECT stock, sales FROM products WHERE user_id = %s AND sales > 0"
-    products_data = execute_query(products_query, (current_user.id,), fetch_all=True)
-    
-    prediction_result = {"predicted_sales": 0, "confidence": "low", "message": "No data available"}
-    
+        """,
+        (current_user.id,),
+        fetch_all=True
+    )
+
+    # AI prediction
+    products_data = execute_query(
+        "SELECT stock, sales FROM products WHERE user_id = %s AND sales > 0",
+        (current_user.id,),
+        fetch_all=True
+    )
+
+    prediction_result = {
+        "predicted_sales": 0,
+        "confidence": "low",
+        "message": "No data available"
+    }
+
     if products_data and len(products_data) >= 2:
-        stocks = [p['stock'] for p in products_data]
-        sales = [p['sales'] for p in products_data]
+        stocks = [p["stock"] for p in products_data]
+        sales = [p["sales"] for p in products_data]
         total_stock = sum(stocks)
-        
+
         if total_stock > 0:
-            prediction_result = predictor.train_and_predict(total_stock, stocks, sales)
-    
-    # Sales trend (last 7 days)
-    trend_query = """
-        SELECT 
-            DATE(sale_date) as date,
-            SUM(quantity_sold) as daily_sales,
-            SUM(revenue) as daily_revenue,
-            SUM(profit) as daily_profit
+            # FIXED: correct argument order — (stocks, sales, input_stock)
+            prediction_result = predictor.train_and_predict(stocks, sales, total_stock)
+
+    # 7-day sales trend
+    sales_trend = execute_query(
+        """
+        SELECT
+            DATE(sale_date)      AS date,
+            SUM(quantity_sold)   AS daily_sales,
+            SUM(revenue)         AS daily_revenue,
+            SUM(profit)          AS daily_profit
         FROM sales_history
         WHERE user_id = %s AND sale_date >= %s
         GROUP BY DATE(sale_date)
         ORDER BY date DESC
         LIMIT 7
-    """
-    
-    sales_trend = execute_query(
-        trend_query,
+        """,
         (current_user.id, (end_date - timedelta(days=7)).date()),
         fetch_all=True
     )
-    
+
     return {
         "stats": stats,
         "top_products": top_products or [],
@@ -132,111 +127,92 @@ async def get_overview_analytics(
         "period_days": days
     }
 
-# ==================== COMPANY-WISE ANALYTICS ====================
+
+# ==================== COMPANY ANALYTICS ====================
 
 @router.get("/analytics/company/{company_id}", response_model=dict)
 async def get_company_analytics(
     company_id: int,
-    days: int = 30,
+    days: int = Query(default=30, ge=1, le=365),
     current_user: User = Depends(get_current_user)
 ):
     """
-    Get analytics for specific company/brand
-    
-    - Company statistics (sales, revenue, profit)
-    - All products for this company
-    - Product-wise sales breakdown
-    - ABC Classification (Best/Moderate/Slow sellers)
+    Analytics for a specific company/brand.
+    - Company stats (sales, revenue, profit)
+    - Product-wise breakdown
+    - ABC classification (Pareto analysis)
     """
-    
     start_date = (datetime.now() - timedelta(days=days)).date()
-    
-    # Company details
-    company_query = "SELECT * FROM companies WHERE id = %s"
-    company = execute_query(company_query, (company_id,), fetch_one=True)
-    
+
+    company = execute_query(
+        "SELECT * FROM companies WHERE id = %s",
+        (company_id,),
+        fetch_one=True
+    )
+
     if not company:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Company not found"
-        )
-    
-    # Company statistics
-    stats_query = """
-        SELECT 
-            COALESCE(SUM(quantity_sold), 0) as sales,
-            COALESCE(SUM(revenue), 0) as revenue,
-            COALESCE(SUM(profit), 0) as profit,
-            COUNT(DISTINCT product_id) as products_sold
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Company not found")
+
+    stats = execute_query(
+        """
+        SELECT
+            COALESCE(SUM(quantity_sold), 0) AS sales,
+            COALESCE(SUM(revenue), 0)       AS revenue,
+            COALESCE(SUM(profit), 0)        AS profit,
+            COUNT(DISTINCT product_id)      AS products_sold
         FROM sales_history
         WHERE user_id = %s AND company_id = %s AND sale_date >= %s
-    """
-    
-    stats = execute_query(
-        stats_query,
+        """,
         (current_user.id, company_id, start_date),
         fetch_one=True
     )
-    
-    # Company products with sales data
-    products_query = """
-        SELECT 
-            p.id,
-            p.product_name,
-            p.product_type,
-            p.stock,
-            p.price,
-            p.cost,
-            p.reorder_level,
-            COALESCE(SUM(s.quantity_sold), 0) as sold,
-            COALESCE(SUM(s.revenue), 0) as revenue,
-            COALESCE(SUM(s.profit), 0) as profit
+
+    products = execute_query(
+        """
+        SELECT
+            p.id, p.product_name, p.product_type,
+            p.stock, p.price, p.cost, p.reorder_level,
+            COALESCE(SUM(s.quantity_sold), 0) AS sold,
+            COALESCE(SUM(s.revenue), 0)       AS revenue,
+            COALESCE(SUM(s.profit), 0)        AS profit
         FROM products p
         LEFT JOIN sales_history s ON p.id = s.product_id AND s.sale_date >= %s
         WHERE p.user_id = %s AND p.company_id = %s
         GROUP BY p.id, p.product_name, p.product_type, p.stock, p.price, p.cost, p.reorder_level
         ORDER BY sold DESC
-    """
-    
-    products = execute_query(
-        products_query,
+        """,
         (start_date, current_user.id, company_id),
         fetch_all=True
     )
-    
-    # ABC Classification (Pareto Analysis)
+
+    # ABC Classification (Pareto)
     abc_classification = []
     if products:
-        total_revenue = sum(float(p['revenue']) for p in products)
-        
+        total_revenue = sum(float(p["revenue"]) for p in products)
         if total_revenue > 0:
             cumulative = 0
             for product in products:
-                revenue = float(product['revenue'])
+                revenue = float(product["revenue"])
                 cumulative += revenue
                 percentage = (cumulative / total_revenue) * 100
-                
-                # ABC Categories
+
                 if percentage <= 80:
-                    category = 'A'
-                    recommendation = "🔥 Best seller - Maintain high stock levels"
+                    category, recommendation = "A", "🔥 Best seller - Maintain high stock levels"
                 elif percentage <= 95:
-                    category = 'B'
-                    recommendation = "👍 Moderate seller - Regular stock monitoring"
+                    category, recommendation = "B", "👍 Moderate seller - Regular stock monitoring"
                 else:
-                    category = 'C'
-                    recommendation = "⚠️ Slow mover - Consider reducing stock or promotions"
-                
+                    category, recommendation = "C", "⚠️ Slow mover - Consider reducing stock or promotions"
+
                 abc_classification.append({
-                    "product_id": product['id'],
-                    "product_name": product['product_name'],
+                    "product_id": product["id"],
+                    "product_name": product["product_name"],
                     "category": category,
                     "revenue": revenue,
-                    "sold": product['sold'],
-                    "current_stock": product['stock'],
+                    "sold": product["sold"],
+                    "current_stock": product["stock"],
                     "recommendation": recommendation
                 })
-    
+
     return {
         "company": company,
         "stats": stats,
@@ -245,208 +221,308 @@ async def get_company_analytics(
         "period_days": days
     }
 
+
 # ==================== COMPANY COMPARISON ====================
 
 @router.get("/analytics/compare", response_model=List[dict])
 async def compare_companies(
-    days: int = 30,
+    days: int = Query(default=30, ge=1, le=365),
     current_user: User = Depends(get_current_user)
 ):
     """
-    Compare performance across all companies
-    
-    - Revenue comparison
-    - Product count per company
-    - Total stock per company
-    - Sales performance ranking
+    Compare performance across all companies the user has products in.
+    FIXED: Only shows companies where the current user has products (no data leakage).
     """
-    
     start_date = (datetime.now() - timedelta(days=days)).date()
-    
-    query = """
-        SELECT 
+
+    # FIXED: INNER JOIN ensures only companies with this user's products appear
+    comparison = execute_query(
+        """
+        SELECT
             c.id,
             c.company_name,
             c.category,
-            COUNT(DISTINCT p.id) as product_count,
-            COALESCE(SUM(p.stock), 0) as total_stock,
-            COALESCE(SUM(s.quantity_sold), 0) as total_sales,
-            COALESCE(SUM(s.revenue), 0) as total_revenue,
-            COALESCE(SUM(s.profit), 0) as total_profit
+            COUNT(DISTINCT p.id)            AS product_count,
+            COALESCE(SUM(p.stock), 0)       AS total_stock,
+            COALESCE(SUM(s.quantity_sold), 0) AS total_sales,
+            COALESCE(SUM(s.revenue), 0)     AS total_revenue,
+            COALESCE(SUM(s.profit), 0)      AS total_profit
         FROM companies c
-        LEFT JOIN products p ON c.id = p.company_id AND p.user_id = %s
+        INNER JOIN products p ON c.id = p.company_id AND p.user_id = %s
         LEFT JOIN sales_history s ON p.id = s.product_id AND s.sale_date >= %s
         GROUP BY c.id, c.company_name, c.category
-        HAVING product_count > 0
         ORDER BY total_revenue DESC
-    """
-    
-    comparison = execute_query(query, (current_user.id, start_date), fetch_all=True)
+        """,
+        (current_user.id, start_date),
+        fetch_all=True
+    )
+
     return comparison or []
 
-# ==================== AI-POWERED DEMAND FORECASTING ====================
+
+# ==================== AI DEMAND FORECASTING ====================
 
 @router.get("/analytics/forecast/{product_id}", response_model=dict)
 async def forecast_product_demand(
     product_id: int,
-    forecast_days: int = 7,
+    forecast_days: int = Query(default=7, ge=1, le=30),
     current_user: User = Depends(get_current_user)
 ):
     """
-    AI-powered demand forecasting for specific product
-    
-    - Uses Linear Regression
-    - Predicts next 7 days (customizable)
-    - Requires minimum 5 days historical data
+    AI demand forecasting for a specific product.
+    - Uses Linear Regression on historical data
+    - Requires minimum 5 days of historical data
+    - Forecast range: 1–30 days
     """
-    
-    # Verify product belongs to user
-    product_query = """
-        SELECT id, product_name, stock, reorder_level 
-        FROM products 
-        WHERE id = %s AND user_id = %s
-    """
-    product = execute_query(product_query, (product_id, current_user.id), fetch_one=True)
-    
+    product = execute_query(
+        "SELECT id, product_name, stock, reorder_level FROM products WHERE id = %s AND user_id = %s",
+        (product_id, current_user.id),
+        fetch_one=True
+    )
+
     if not product:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Product not found"
-        )
-    
-    # Get historical sales data (last 30 days)
-    sales_query = """
-        SELECT 
-            sale_date,
-            SUM(quantity_sold) as sales
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
+
+    historical_data = execute_query(
+        """
+        SELECT sale_date, SUM(quantity_sold) AS sales
         FROM sales_history
         WHERE product_id = %s
         GROUP BY sale_date
         ORDER BY sale_date ASC
         LIMIT 30
-    """
-    
-    historical_data = execute_query(sales_query, (product_id,), fetch_all=True)
-    
+        """,
+        (product_id,),
+        fetch_all=True
+    )
+
     if not historical_data or len(historical_data) < 5:
         return {
             "product_id": product_id,
-            "product_name": product['product_name'],
-            "current_stock": product['stock'],
+            "product_name": product["product_name"],
+            "current_stock": product["stock"],
             "forecast": [],
-            "message": "Insufficient historical data for forecasting (minimum 5 days required)"
+            "total_forecasted": 0,
+            "message": "Insufficient historical data (minimum 5 days required)"
         }
-    
-    # Prepare data for AI forecasting
-    historical_sales = [int(item['sales']) for item in historical_data]
-    
-    # Get AI forecast
+
+    historical_sales = [int(item["sales"]) for item in historical_data]
     forecast_result = predictor.forecast_demand(historical_sales, forecast_days)
-    
-    # Check if reorder needed
-    total_forecasted = forecast_result.get('total_forecasted', 0)
-    reorder_needed = product['stock'] < total_forecasted
-    
+
+    total_forecasted = forecast_result.get("total_forecasted", 0)
+    reorder_needed = product["stock"] < total_forecasted
+
+    # Days until stockout based on avg daily forecast
+    avg_daily = forecast_result.get("avg_daily_forecast", 0)
+    days_until_stockout = None
+    if avg_daily and avg_daily > 0:
+        days_until_stockout = int(product["stock"] / avg_daily)
+
     return {
         "product_id": product_id,
-        "product_name": product['product_name'],
-        "current_stock": product['stock'],
-        "reorder_level": product['reorder_level'],
+        "product_name": product["product_name"],
+        "current_stock": product["stock"],
+        "reorder_level": product["reorder_level"],
         "reorder_needed": reorder_needed,
+        "days_until_stockout": days_until_stockout,
         **forecast_result
     }
+
 
 # ==================== AI REORDER SUGGESTIONS ====================
 
 @router.get("/analytics/reorder-suggestions", response_model=List[dict])
 async def get_reorder_suggestions(current_user: User = Depends(get_current_user)):
     """
-    Get AI-powered reorder point suggestions
-    
-    - Analyzes sales patterns
+    AI-powered reorder point suggestions.
+    FIXED: Single query instead of N+1 queries per product.
+    - Analyzes last 30 days of sales patterns
     - Calculates optimal reorder points
     - Prioritizes critical stock items
     """
-    
-    # Get all products
-    query = """
-        SELECT 
+    # FIXED: Single JOIN query — no more N+1
+    products = execute_query(
+        """
+        SELECT
             p.id,
             p.product_name,
             p.stock,
             p.reorder_level,
-            c.company_name
+            c.company_name,
+            GROUP_CONCAT(
+                s.quantity_sold
+                ORDER BY s.sale_date DESC
+                SEPARATOR ','
+            ) AS sales_csv
+        FROM products p
+        LEFT JOIN companies c ON p.company_id = c.id
+        LEFT JOIN sales_history s
+            ON p.id = s.product_id
+            AND s.sale_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
+        WHERE p.user_id = %s
+        GROUP BY p.id, p.product_name, p.stock, p.reorder_level, c.company_name
+        ORDER BY p.stock ASC
+        """,
+        (current_user.id,),
+        fetch_all=True
+    )
+
+    suggestions = []
+
+    for product in products:
+        sales_csv = product.get("sales_csv")
+
+        if sales_csv:
+            sales_list = [int(x) for x in sales_csv.split(",") if x.strip().isdigit()]
+        else:
+            sales_list = []
+
+        if len(sales_list) >= 3:
+            reorder_calc = predictor.calculate_reorder_point(sales_list)
+
+            if product["stock"] <= product["reorder_level"]:
+                stock_status = "critical"
+            elif product["stock"] <= reorder_calc["reorder_point"]:
+                stock_status = "warning"
+            else:
+                stock_status = "healthy"
+
+            suggestions.append({
+                "product_id": product["id"],
+                "product_name": product["product_name"],
+                "company_name": product["company_name"],
+                "current_stock": product["stock"],
+                "current_reorder_level": product["reorder_level"],
+                "suggested_reorder_point": reorder_calc["reorder_point"],
+                "avg_daily_sales": reorder_calc["avg_daily_sales"],
+                "status": stock_status
+            })
+        else:
+            # Not enough sales data — still include with basic info
+            suggestions.append({
+                "product_id": product["id"],
+                "product_name": product["product_name"],
+                "company_name": product["company_name"],
+                "current_stock": product["stock"],
+                "current_reorder_level": product["reorder_level"],
+                "suggested_reorder_point": product["reorder_level"],
+                "avg_daily_sales": 0,
+                "status": "critical" if product["stock"] <= product["reorder_level"] else "healthy"
+            })
+
+    return suggestions
+
+
+# ==================== PER PRODUCT FORECAST (ALL PRODUCTS) ====================
+
+@router.get("/analytics/forecast-all", response_model=List[dict])
+async def forecast_all_products(
+    forecast_days: int = Query(default=7, ge=1, le=30),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Get AI demand forecast for ALL products at once.
+    - Only includes products with enough sales history (min 3 days)
+    - Returns forecast, trend, suggested order per product
+    - Sorted by total forecasted units descending
+    """
+    # Get all products for this user
+    products = execute_query(
+        """
+        SELECT p.id, p.product_name, p.stock, p.reorder_level, c.company_name
         FROM products p
         LEFT JOIN companies c ON p.company_id = c.id
         WHERE p.user_id = %s
-        ORDER BY p.stock ASC
-    """
-    
-    products = execute_query(query, (current_user.id,), fetch_all=True)
-    
-    suggestions = []
-    
+        ORDER BY p.product_name ASC
+        """,
+        (current_user.id,),
+        fetch_all=True
+    )
+
+    if not products:
+        return []
+
+    results = []
+
     for product in products:
-        # Get last 30 days of sales
-        sales_query = """
-            SELECT quantity_sold
+        # Get historical daily sales for this product
+        historical_data = execute_query(
+            """
+            SELECT sale_date, SUM(quantity_sold) AS sales
             FROM sales_history
-            WHERE product_id = %s AND sale_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
-            ORDER BY sale_date DESC
-        """
-        
-        sales_data = execute_query(sales_query, (product['id'],), fetch_all=True)
-        
-        if sales_data and len(sales_data) >= 3:
-            sales_list = [int(s['quantity_sold']) for s in sales_data]
-            reorder_calc = predictor.calculate_reorder_point(sales_list)
-            
-            # Determine status
-            if product['stock'] <= product['reorder_level']:
-                status = "critical"
-            elif product['stock'] <= reorder_calc['reorder_point']:
-                status = "warning"
-            else:
-                status = "healthy"
-            
-            suggestions.append({
-                "product_id": product['id'],
-                "product_name": product['product_name'],
-                "company_name": product['company_name'],
-                "current_stock": product['stock'],
-                "current_reorder_level": product['reorder_level'],
-                "suggested_reorder_point": reorder_calc['reorder_point'],
-                "avg_daily_sales": reorder_calc['avg_daily_sales'],
-                "status": status
-            })
-    
-    return suggestions
+            WHERE product_id = %s
+            GROUP BY sale_date
+            ORDER BY sale_date ASC
+            LIMIT 30
+            """,
+            (product['id'],),
+            fetch_all=True
+        )
+
+        if not historical_data or len(historical_data) < 3:
+            continue  # Skip products with insufficient data
+
+        historical_sales = [int(item['sales']) for item in historical_data]
+        forecast_result = predictor.forecast_demand(historical_sales, forecast_days)
+
+        total_forecasted = forecast_result.get('total_forecasted', 0)
+        avg_daily = forecast_result.get('avg_daily_forecast', 0)
+        trend = forecast_result.get('trend', {})
+
+        # Days until stockout
+        days_until_stockout = None
+        if avg_daily and avg_daily > 0:
+            days_until_stockout = int(product['stock'] / avg_daily)
+
+        # Suggested order = forecasted + 10% buffer
+        suggested_order = int(total_forecasted * 1.1)
+
+        results.append({
+            "product_id": product['id'],
+            "product_name": product['product_name'],
+            "company_name": product['company_name'],
+            "current_stock": product['stock'],
+            "reorder_level": product['reorder_level'],
+            "forecast_units": total_forecasted,
+            "suggested_order": suggested_order,
+            "avg_daily_forecast": round(float(avg_daily), 1),
+            "days_until_stockout": days_until_stockout,
+            "trend_direction": trend.get('direction', 'stable'),
+            "trend_strength": trend.get('strength', 'weak'),
+            "confidence": forecast_result.get('confidence', 'low'),
+            "data_days": forecast_result.get('data_points_used', 0),
+            "reorder_needed": product['stock'] < total_forecasted,
+        })
+
+    # Sort by forecasted units descending
+    results.sort(key=lambda x: x['forecast_units'], reverse=True)
+    return results
+
 
 # ==================== PROFIT ANALYSIS ====================
 
 @router.get("/analytics/profit-analysis", response_model=dict)
 async def get_profit_analysis(
-    days: int = 30,
+    days: int = Query(default=30, ge=1, le=365),
     current_user: User = Depends(get_current_user)
 ):
     """
-    Detailed profit analysis
-    
+    Detailed profit analysis.
     - Most profitable products
     - Profit margins
-    - Revenue vs Profit comparison
+    - Revenue vs profit comparison
     """
-    
     start_date = (datetime.now() - timedelta(days=days)).date()
-    
-    query = """
-        SELECT 
+
+    profit_data = execute_query(
+        """
+        SELECT
             p.product_name,
             c.company_name,
-            SUM(s.quantity_sold) as units_sold,
-            SUM(s.revenue) as total_revenue,
-            SUM(s.profit) as total_profit,
-            ROUND((SUM(s.profit) / SUM(s.revenue)) * 100, 2) as profit_margin_percent
+            SUM(s.quantity_sold)                                    AS units_sold,
+            SUM(s.revenue)                                          AS total_revenue,
+            SUM(s.profit)                                           AS total_profit,
+            ROUND((SUM(s.profit) / NULLIF(SUM(s.revenue), 0)) * 100, 2) AS profit_margin_percent
         FROM sales_history s
         LEFT JOIN products p ON s.product_id = p.id
         LEFT JOIN companies c ON s.company_id = c.id
@@ -455,10 +531,11 @@ async def get_profit_analysis(
         HAVING total_revenue > 0
         ORDER BY total_profit DESC
         LIMIT 20
-    """
-    
-    profit_data = execute_query(query, (current_user.id, start_date), fetch_all=True)
-    
+        """,
+        (current_user.id, start_date),
+        fetch_all=True
+    )
+
     return {
         "profit_analysis": profit_data or [],
         "period_days": days
